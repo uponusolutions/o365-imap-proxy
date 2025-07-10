@@ -27,6 +27,7 @@ import (
 
 	"github.com/emersion/go-imap"
 	"github.com/emersion/go-imap/commands"
+	"github.com/samber/lo"
 	"github.com/sirupsen/logrus"
 
 	"go.linka.cloud/o365-imap-proxy/pkg/oauth"
@@ -208,12 +209,25 @@ func (p *proxy) handle(ctx context.Context, client net.Conn) error {
 	proxyClient := func() error {
 		log := log.WithField("direction", "client->upstream")
 		mu.RLock()
-		if state.authenticated {
+		// The cmd parser should stop analysing requests if the client is authenticating
+		// because it isn't compatible with all possible requests and destroys them when used.
+		// Some clients don't wait and send directly the next commands before the authentication has succeeded,
+		// which lead to issues.
+		if state.authenticated || state.authenticating {
 			mu.RUnlock()
-			if _, err := io.Copy(upstream, clientReader); err != nil {
-				return err
+			for {
+				bs := make([]byte, 1024)
+				i, err := clientReader.Read(bs)
+				if err != nil {
+					return err
+				}
+				log.Debugf("Send command to server after authentication started: %v", string(bs[0:i]))
+
+				_, err = upstream.Write(bs[0:i])
+				if err != nil {
+					return err
+				}
 			}
-			return io.EOF
 		}
 		mu.RUnlock()
 		fields, err := clientImapReader.ReadLine()
@@ -224,16 +238,18 @@ func (p *proxy) handle(ctx context.Context, client net.Conn) error {
 		if err := cmd.Parse(fields); err != nil {
 			return err
 		}
-		switch cmd.Name {
-		case Login:
-			log.Debugf("LOGIN command received")
+
+		if cmd.Name == Login {
+			log.Debugf("LOGIN command received: %v", cmd.Arguments)
 			mu.Lock()
-			defer mu.Unlock()
 			state.authenticating = true
+			mu.Unlock()
+
 			if len(cmd.Arguments) != 2 {
 				log.Infof("LOGIN command received with invalid number of arguments")
 				return errors.New("login: invalid number of arguments")
 			}
+
 			xoauth2, err := getLoginCmd(ctx, cmd.Arguments[0].(string), cmd.Arguments[1].(string))
 			if err != nil {
 				log.Infof("LOGIN command received with invalid credentials")
@@ -241,10 +257,9 @@ func (p *proxy) handle(ctx context.Context, client net.Conn) error {
 			}
 			xoauth2.Tag = cmd.Tag
 			cmd = xoauth2
-		default:
-
 		}
-		log.WithField("command", cmd.Name).WithField("tag", cmd.Tag).Debugf("Sending command: %v %v", cmd.Name, cmd.Arguments)
+
+		log.WithField("command", cmd.Name).WithField("tag", cmd.Tag).Debugf("Send command to server: %v %v", cmd.Name, cmd.Arguments)
 		if err := cmd.WriteTo(upstreamImapReader.Writer); err != nil {
 			return err
 		}
@@ -255,10 +270,20 @@ func (p *proxy) handle(ctx context.Context, client net.Conn) error {
 		mu.RLock()
 		if state.authenticated {
 			mu.RUnlock()
-			if _, err := io.Copy(client, upstreamReader); err != nil {
-				return err
+
+			for {
+				bs := make([]byte, 1024)
+				i, err := upstreamReader.Read(bs)
+				if err != nil {
+					return err
+				}
+				log.Debugf("Send command to client after authentication: %v", string(bs[0:i]))
+
+				_, err = client.Write(bs[0:i])
+				if err != nil {
+					return err
+				}
 			}
-			return io.EOF
 		}
 		mu.RUnlock()
 		fields, err := upstreamImapReader.ReadLine()
@@ -271,11 +296,10 @@ func (p *proxy) handle(ctx context.Context, client net.Conn) error {
 		}
 		switch cmd.Name {
 		case Capability:
-			for i, v := range cmd.Arguments {
-				if v.(string) == "AUTH=XOAUTH2" {
-					cmd.Arguments[i] = "AUTH=PLAIN"
-				}
-			}
+			cmd.Arguments = lo.Filter(cmd.Arguments, func(v any, _ int) bool {
+				return !strings.HasPrefix(v.(string), "AUTH=")
+			})
+			cmd.Arguments = append(cmd.Arguments, "AUTH=PLAIN")
 		case No:
 			log.Debugf("NO: %v", cmd.Arguments)
 			mu.Lock()
@@ -289,7 +313,7 @@ func (p *proxy) handle(ctx context.Context, client net.Conn) error {
 			}
 			mu.Unlock()
 		}
-		log.WithField("command", cmd.Name).WithField("tag", cmd.Tag).Debugf("Received command: %v %v", cmd.Name, cmd.Arguments)
+		log.WithField("command", cmd.Name).WithField("tag", cmd.Tag).Debugf("Send command to client: %v %v", cmd.Name, cmd.Arguments)
 		if err := cmd.WriteTo(clientImapReader.Writer); err != nil {
 			return err
 		}
