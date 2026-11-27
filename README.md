@@ -18,12 +18,6 @@ See [Microsoft docs](https://learn.microsoft.com/en-us/exchange/client-developer
 
 ## Installation
 
-### Docker
-
-```bash
-docker pull linkacloud/o365-imap-proxy:latest
-```
-
 ### From source
 
 To build the binary from source, you need to have Go >= 1.24.3 installed on your machine.
